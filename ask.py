@@ -10,6 +10,11 @@ import json
 import argparse
 import asyncio
 import mdv
+import mdv.markdownviewer as mdv_module
+from pygments import highlight
+from pygments.formatters import Terminal256Formatter
+from pygments.lexers import TextLexer, get_lexer_by_name
+from pygments.util import ClassNotFound
 from contextlib import asynccontextmanager
 from prompt_toolkit import PromptSession, ANSI
 from mcp import ClientSession
@@ -36,6 +41,9 @@ AUTO_COMPACT_THRESHOLD = 25
 
 # the system prompt asks for this character at the end of each answer, so we can detect truncation
 STOP_CHAR = '⏎'
+
+# shown in place of a code block while it is still streaming in
+HELD_TEXT = '… code'
 
 GREEN   = '\033[92m'
 YELLOW  = '\033[33m'
@@ -568,6 +576,56 @@ def transform_wide_tables(text: str, width: int) -> str:
     index += 1
   return '\n'.join(output)
 
+# mdv prefixes code lines with '| ' and uses its own theme colours. Instead, drop the prefix and
+# highlight code with a pygments style.
+CODE_STYLE = 'monokai'
+CODE_FORMATTER = Terminal256Formatter(style=CODE_STYLE)
+
+DIFF_LANGS = {'diff', 'patch', 'udiff'}
+
+def looks_like_diff(raw_code: str) -> bool:
+  """Pygments can't guess diffs that lack git/---/+++ headers, so use a simple check."""
+  lines = [line for line in raw_code.split('\n') if line.strip()]
+  changes = sum(1 for line in lines if line[0] in '+-' and not line.startswith(('---', '+++')))
+  return changes > 0 and all(line[0] in '+- @\\' or line.startswith('diff ') for line in lines)
+
+def highlight_code(raw_code: str, lang: str | None = None) -> str:
+  lexer = None
+  lang = (lang or '').removeprefix('language-').lower()
+  if lang in DIFF_LANGS:
+    lexer = get_lexer_by_name('diff')
+  elif lang:
+    try:
+      lexer = get_lexer_by_name(lang)
+    except ClassNotFound:
+      pass
+  if lexer is None and looks_like_diff(raw_code):
+    lexer = get_lexer_by_name('diff')
+  if lexer is None:
+    # no guessing: it misfires on command output and other plain text
+    lexer = TextLexer()
+  return highlight(raw_code, lexer, CODE_FORMATTER).rstrip('\n')
+
+mdv_module.code_pref = ''
+mdv_module.style_ansi = highlight_code
+
+# mdv colours **strong**, *emphasis* and `inline code` by changing the text colour. Use ANSI attributes instead:
+# bold, italic, and white text on a grey background for inline code.
+INLINE_CODE_BG = 238  # 256-colour ANSI code for the inline code background
+INLINE_CODE_FG = 231
+_mdv_col = mdv_module.col
+
+def _col_with_styles(s, c, bg=0, no_reset=0):
+  m = mdv_module
+  s = s.replace(m.stng_start, '\033[1m').replace(m.stng_end, '\033[22m')
+  s = s.replace(m.emph_start, '\033[3m').replace(m.emph_end, '\033[23m')
+  # code ends by restoring the default background and the surrounding text colour
+  s = s.replace(m.code_start, f'\033[48;5;{INLINE_CODE_BG}m\033[38;5;{INLINE_CODE_FG}m')
+  s = s.replace(m.code_end, f'\033[49m\033[38;5;{c}m')
+  return _mdv_col(s, c, bg, no_reset)
+
+mdv_module.col = _col_with_styles
+
 def render_markdown(text: str) -> str:
   """Convert markdown to ANSI."""
   width = shutil.get_terminal_size((80, 24)).columns
@@ -579,7 +637,7 @@ def split_markdown_blocks(text: str) -> tuple[list[str], str]:
   """Splits off the completed markdown blocks so they can be rendered.
 
   Returns list of complete blocks, along with the trailing remainder of text that is still in progress.
-  A block end with a blank line, unless it falls inside a fenced code block.
+  A block ends with a blank line, unless it is within fenced code block.
   The last line is never treated as a boundary, as it may be mid-paragraph with more text yet to arrive.
   """
   lines = text.split('\n')
@@ -588,11 +646,13 @@ def split_markdown_blocks(text: str) -> tuple[list[str], str]:
   in_fence = False
   consumed = 0
   for index, line in enumerate(lines):
+    closes_fence = False
     if line.lstrip().startswith('```'):
       in_fence = not in_fence
+      closes_fence = not in_fence
     current.append(line)
-    # if not fenced code block and line is blank and not last line
-    if not in_fence and line.strip() == '' and index < len(lines) - 1:
+    # if not fenced code block and line is blank or closes a code block, and not last line
+    if not in_fence and (closes_fence or line.strip() == '') and index < len(lines) - 1:
       # then this is end of block
       block = '\n'.join(current).strip()
       if block:
@@ -600,6 +660,9 @@ def split_markdown_blocks(text: str) -> tuple[list[str], str]:
       current = []
       consumed = index + 1
   return blocks, '\n'.join(lines[consumed:])
+
+def has_open_fence(text: str) -> bool:
+  return sum(1 for line in text.split('\n') if line.lstrip().startswith('```')) % 2 == 1
 
 # -----------------------------------------------------------------------------
 
@@ -619,6 +682,8 @@ class StreamPrinter:
     self.rendered = False
     # set if the live region grows too tall to erase. if set we will only show raw text
     self.raw_only = False
+    # set while an unfinished code block is still streaming in. if set we show a placeholder, to be replaced when it fully arrives
+    self.held = False
 
   def _write(self, ansi_text: str, plain_text: str):
     self.live += plain_text
@@ -657,9 +722,23 @@ class StreamPrinter:
     for block in blocks:
       sys.stdout.write(render_markdown(block).rstrip('\n') + '\n')
     self.rendered = True
+    self.held = False
     self.pending = remainder
     # re-print the tail that is not yet a complete block
     self._write(remainder, remainder)
+
+  def _hold(self, blocks: list[str], remainder: str) -> bool:
+    # the tail is an unfinished code block: render any completed blocks, then show a placeholder instead of its raw text
+    if not self._erase_live():
+      return False
+    for block in blocks:
+      sys.stdout.write(render_markdown(block).rstrip('\n') + '\n')
+    if blocks:
+      self.rendered = True
+    self.pending = remainder
+    self._write(f'{DK_GREY}{HELD_TEXT}{COL_END}', HELD_TEXT)
+    self.held = True
+    return True
 
   def on_reasoning(self, delta: str):
     # reasoning is only shown while we wait for the answer, so stop once it starts
@@ -675,9 +754,21 @@ class StreamPrinter:
         self._commit_live()
         sys.stdout.write('\n')
     self.pending += delta
-    self._write(delta, delta)
-    if not self.raw_only:
-      self._render(*split_markdown_blocks(self.pending))
+    if self.raw_only:
+      self._write(delta, delta)
+      return
+    blocks, remainder = split_markdown_blocks(self.pending)
+    if has_open_fence(remainder):
+      if blocks or not self.held:
+        if not self._hold(blocks, remainder):
+          self.raw_only = True
+          self._write(delta, delta)
+    elif self.held:
+      # the code block is complete, so replace the placeholder with the rendered output
+      self._render(blocks, remainder)
+    else:
+      self._write(delta, delta)
+      self._render(blocks, remainder)
 
   def finish(self):
     # render whatever is left once the response is complete
