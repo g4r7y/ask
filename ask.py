@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-
+import threading
 import inspect
 import os
 import re
@@ -17,6 +17,7 @@ from pygments.lexers import TextLexer, get_lexer_by_name
 from pygments.util import ClassNotFound
 from contextlib import asynccontextmanager
 from prompt_toolkit import PromptSession, ANSI
+from prompt_toolkit.patch_stdout import patch_stdout
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.client.stdio import stdio_client, StdioServerParameters
@@ -60,6 +61,7 @@ mcp_server_config: dict = {}
 # tools fetched from MCP servers at startup: a flat list of (server_name, tool) tuples
 mcp_tools: list[tuple[str, Tool]] = []
 
+_mcp_tools_lock = threading.Lock()
 
 # the current working directory, changed with the /cd command. MCP tool calls are constrained to it.
 working_dir: str = os.path.realpath(os.getcwd())
@@ -128,22 +130,30 @@ async def _call_mcp_tool(config: dict, tool_function: str, tool_args: dict) -> d
     text = ''.join(block.text for block in result.content if block.type == 'text')
     return { 'result': text }
 
-def connect_mcp_servers():
-  """Connect to the MCP server, fetch its tool list, then disconnect."""
-  global mcp_tools
-  mcp_tools = []
-  if not mcp_server_config:
-    return
-  
-  for server_name in mcp_server_config:
-    print(f'{DK_GREY}Connecting to MCP server: {server_name}{COL_END} ', end='', flush=True)
+def _connect_mcp_server(server_name, config):        
+    # Show connecting message
+    print(f'{DK_GREY}Connecting to MCP server: {server_name}...{COL_END}')
     try:
-      tools = asyncio.run(_fetch_mcp_tools(mcp_server_config[server_name]))
-      for tool in tools:
-        mcp_tools.append((server_name, tool))
-      print(f'{DK_GREY}✔{COL_END}')
+        tools = asyncio.run(_fetch_mcp_tools(config))
+        with _mcp_tools_lock:
+            for tool in tools:
+                mcp_tools.append((server_name, tool))
+        print(f'{DK_GREY}Connected to MCP server: {server_name} \u2714{COL_END}')
     except Exception as err:
-      print(f'{DK_GREY}✘\n{RED}Failed to connect to MCP server {server_name}: {err}{COL_END}')
+        print(f'{RED}Failed to connect to MCP server {server_name}: {err}{COL_END}')
+
+
+def connect_mcp_servers():
+    global mcp_tools
+    mcp_tools = []
+    if not mcp_server_config:
+        return
+    threads = []
+    for server_name, cfg in mcp_server_config.items():
+        t = threading.Thread(target=_connect_mcp_server, args=(server_name, cfg), daemon=True)
+        t.start()
+        threads.append(t)
+    # Do not join; return immediately
 
 def _validate_mpc_server_config(config) -> str | None:
   if not isinstance(config, dict):
@@ -385,6 +395,7 @@ def streaming_llm_request(creds: dict[str, str], model: str, payload: dict, on_t
         try:
           chunk = json.loads(data)
         except json.JSONDecodeError:
+          print(f'Invalid JSON response: {data}')
           continue
 
         if schema == 'openai':
@@ -795,6 +806,10 @@ class Chat:
     self.creds = {}
     self.model = initial_model
     self.done = False
+    self.session = PromptSession(
+        ANSI(f"{GREEN}Ask: "),
+        multiline=False # change to True if we want to allow CR in input
+    )
 
   def _system_message(self):
     main_clause = "You are a helpful assistant called Bob. Please answer questions briefly and professionally, without asking follow up questions. Format all responses using markdown. Don't use markdown tables with more than 4 columns."
@@ -831,11 +846,9 @@ class Chat:
     while not self.done:
       if ask_prompt:
         # get user prompt 
-        session = PromptSession(
-          ANSI(f"{GREEN}Ask: "), 
-          multiline=False # use True to allow CR in input
-        )
-        prompt = session.prompt()
+        # patch_stdout lets background threads print without corrupting the prompt
+        with patch_stdout(raw=True):
+          prompt = self.session.prompt()
         if (prompt[:1] == '/'):
           self._dispatch_command(prompt[1:])
           ask_prompt = True
