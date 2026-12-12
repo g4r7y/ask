@@ -360,15 +360,14 @@ def synchronous_llm_request(creds: dict[str, str], model: str, payload: dict[str
   return answer
 
 def streaming_llm_request(creds: dict[str, str], model: str, payload: dict, on_text, on_reasoning):
-  """Send a request to cloudflare workers AI and receive server-sent event (SSE) stream with
-  incremental response. Response deltas are passed to callbacks for rendering as they come in.
+  """Send a request to the OpenAI-compatible chat completions endpoint and receive server-sent event (SSE) 
+  stream with incremental response. Response deltas are passed to callbacks for rendering as they come in.
   """
   on_text = on_text or (lambda _: None)
   on_reasoning = on_reasoning or (lambda _: None)
-  urlTemplate = 'https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{cf_model}'
-  url = urlTemplate.format(account=creds['account'], cf_model=MODELS[model]['name'])
+  url = 'https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1/chat/completions'.format(account=creds['account'])
   hdrs = { 'Authorization': 'Bearer ' + creds['token'], 'Accept': 'text/event-stream' }
-  payload = { **payload, 'stream': True }
+  payload = { **payload, 'model': MODELS[model]['name'], 'stream': True }
 
   schema = MODELS[model]['schema']
   answer = ''
@@ -398,56 +397,47 @@ def streaming_llm_request(creds: dict[str, str], model: str, payload: dict, on_t
           print(f'Invalid JSON response: {data}')
           continue
 
-        if schema == 'openai':
-          choices = chunk.get('choices') or []
-          if not choices:
-            # final usage-only chunk
-            continue
-          choice = choices[0]
-          delta = choice.get('delta') or {}
+        choices = chunk.get('choices') or []
+        if not choices:
+          # final usage-only chunk
+          continue
+        choice = choices[0]
+        delta = choice.get('delta') or {}
 
-          text = as_text(delta.get('content')) or ''
-          if text:
-            answer += text
-            on_text(text)
+        text = as_text(delta.get('content')) or ''
+        if text:
+          answer += text
+          on_text(text)
 
-          # some models have 'reasoning', others have 'reasoning_content'
-          for key in ('reasoning_content', 'reasoning'):
-            thinking = as_text(delta.get(key)) or ''
-            if thinking:
-              # remember which key this model uses, so we can echo it back when making tool calls
-              reasoning_key = key
-              reasoning += thinking
-              on_reasoning(thinking)
-              break
+        # some models have 'reasoning', others have 'reasoning_content'
+        for key in ('reasoning_content', 'reasoning'):
+          thinking = as_text(delta.get(key)) or ''
+          if thinking:
+            # remember which key this model uses, so we can echo it back when making tool calls
+            reasoning_key = key
+            reasoning += thinking
+            on_reasoning(thinking)
+            break
 
-          for tc in delta.get('tool_calls') or []:
-            index = tc.get('index')
-            if index is None:
-              index = max(tool_frags) if tool_frags else 0
-            if index not in tool_frags:
-              # create new tool frag
-              tool_frags[index] = { 'id': None, 'name': None, 'arguments': '' }
-            frag = tool_frags[index]  
-            # populate tool frag from tool_call chunk                                                                                                                                                             ┃
-            if tc.get('id'):
-              frag['id'] = tc['id']
-            function = tc.get('function') or {}
-            if function.get('name'):
-              frag['name'] = function['name']
-            # arguments arrive as partial JSON string fragments
-            frag['arguments'] += function.get('arguments') or ''
+        for tc in delta.get('tool_calls') or []:
+          index = tc.get('index')
+          if index is None:
+            index = max(tool_frags) if tool_frags else 0
+          if index not in tool_frags:
+            # create new tool frag
+            tool_frags[index] = { 'id': None, 'name': None, 'arguments': '' }
+          frag = tool_frags[index]  
+          # populate tool frag from tool_call chunk                                                                                                                                                             ┃
+          if tc.get('id'):
+            frag['id'] = tc['id']
+          function = tc.get('function') or {}
+          if function.get('name'):
+            frag['name'] = function['name']
+          # arguments arrive as partial JSON string fragments
+          frag['arguments'] += function.get('arguments') or ''
 
-          if choice.get('finish_reason'):
-            finish_reason = choice['finish_reason']
-
-        elif schema == 'llama':
-          # doesn't support tool calls or reasoning
-          text = as_text(chunk.get('response')) or ''
-          if text:
-            answer += text
-            on_text(text)
-
+        if choice.get('finish_reason'):
+          finish_reason = choice['finish_reason']
   except Exception as err:
     print(f'\n{RED}Error: {err}{COL_END}')
     return None
@@ -483,7 +473,9 @@ def prompt_llm(creds: dict[str, str], model: str, messages: list[dict[str, str]]
 
   if MODELS[model]['schema'] == 'openai':
     # assuming all our 'openai' type models support tool calling
-    payload['tools'] = get_tools()
+    tools = get_tools()
+    if tools:
+      payload['tools'] = tools
     # set generous truncation limit (unlike llama, we don't expect early truncation)
     payload['max_tokens'] = 2048
 
@@ -945,6 +937,7 @@ class Chat:
     summary = get_summary(self.creds, self.conversation[1:compaction_index])
     summary_message = { 'role': 'assistant', 'content': summary }
     self.conversation = [self._system_message()] + [summary_message] + self.conversation[compaction_index:]
+    print(self.conversation)
     print(f'{BR_CYAN}Conversation compacted.{COL_END}')
 
   def set_model(self, cmd_args):
