@@ -1,5 +1,5 @@
-cf-creds.sh
 mcp.json
+providers.json
 *env/
 __pycache__/
 .*

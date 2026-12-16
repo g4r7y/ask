@@ -1,0 +1,48 @@
+{
+  "defaultModel": "cloudflare/gpt-oss-120b",
+  "compactionModel": "cloudflare/llama-3.2",
+  "providers": {
+    "cloudflare": {
+      "baseUrl": "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT}/ai/v1",
+      "apiKey": "${CLOUDFLARE_API_TOKEN}",
+      "models": [
+        { "name": "gemma-4", "id": "@cf/google/gemma-4-26b-a4b-it" },
+        { "name": "gpt-oss-20b", "id": "@cf/openai/gpt-oss-20b" },
+        { "name": "gpt-oss-120b", "id": "@cf/openai/gpt-oss-120b" },
+        { "name": "nemotron-3", "id": "@cf/nvidia/nemotron-3-120b-a12b" },
+        { "name": "qwen-3.8", "id": "@cf/qwen/qwen3.8-27b" },
+        { "name": "glm-4.7-flash", "id": "@cf/zai-org/glm-4.7-flash", "maxTokens": 8192 },
+        { "name": "llama-3.2", "id": "@cf/meta/llama-3.2-3b-instruct", "tools": false, "stopChar": true },
+        { "name": "llama-4-scout", "id": "@cf/meta/llama-4-scout-17b-16e-instruct", "tools": false, "stopChar": true }
+      ]
+    },
+    "bedrock": {
+      "baseUrl": "https://bedrock-runtime.${AWS_REGION}.amazonaws.com/openai/v1",
+      "apiKey": "${AWS_BEARER_TOKEN_BEDROCK}",
+      "models": [
+        { "name": "ergo", "id": "global.amazon.ergo-1.0", "maxTokens": 8192 },
+        { "name": "deepseek-v3.2", "id": "deepseek.v3.2" },
+        { "name": "gpt-5.6-luna", "id": "global.openai.gpt-5.6-luna", "extraParams": { "reasoning_effort": "none" } },
+        { "name": "gpt-6.1-terra", "id": "global.openai.gpt-6.1-terra", "extraParams": { "reasoning_effort": "none" } }
+      ]
+    },
+    "bedrock-mantle": {
+      "baseUrl": "https://bedrock-mantle.${AWS_REGION}.api.aws/v1",
+      "apiKey": "${AWS_BEARER_TOKEN_BEDROCK}",
+      "models": [
+        { "name": "gpt-oss-20b", "id": "openai.gpt-oss-20b" },
+        { "name": "gpt-oss-120b", "id": "openai.gpt-oss-120b" },
+        { "name": "qwen3-coder-next", "id": "qwen.qwen3-coder-next" }
+      ]
+    },
+    "github-copilot": {
+      "baseUrl": "https://api.githubcopilot.com",
+      "apiKey": "${COPILOT_GITHUB_TOKEN}",
+      "models": [
+        { "name": "haiku-5.5", "id": "claude-haiku-5.5", "extraParams": { "reasoning_effort": "medium" } },
+        { "name": "sonnet-5.5", "id": "claude-sonnet-5.5", "extraParams": { "reasoning_effort": "medium" }  },
+        { "name": "opus-5.5", "id": "claude-opus-5.5" } 
+      ]
+    }
+  }
+}

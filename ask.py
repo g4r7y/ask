@@ -25,34 +25,25 @@ from mcp.types import Tool, Root, ListRootsResult
 from pathlib import Path
 from requests.models import HTTPError
 
-MODELS = {
-  'gemma'         : { 'name': '@cf/google/gemma-4-26b-a4b-it', 'schema': 'openai' },
-  'gpt'           : { 'name': '@cf/openai/gpt-oss-20b', 'schema': 'openai' },
-  'gpt-large'     : { 'name': '@cf/openai/gpt-oss-120b', 'schema': 'openai' },
-  'nemotron-large': { 'name': '@cf/nvidia/nemotron-3-120b-a12b', 'schema': 'openai' },
-  'qwen-3.8'      : { 'name': '@cf/qwen/qwen3.8-27b', 'schema': 'openai' },
-  'glm-4.7-flash' : { 'name': '@cf/zai-org/glm-4.7-flash', 'schema': 'openai' },
-  'llama-small'   : { 'name': '@cf/meta/llama-3.2-3b-instruct', 'schema': 'llama' },
-  'llama'         : { 'name': '@cf/meta/llama-4-scout-17b-16e-instruct', 'schema': 'llama' },
-  'llava'         : { 'name': '@cf/llava-hf/llava-1.5-7b-hf', 'schema': 'image_description' }
-}
+# default for all models, unless over-ridden in providers.json
+DEFAULT_MAX_TOKENS = 2048
 
 # when size of conversation exceeds this threshold the conversation will be compacted to reduce token usage
 AUTO_COMPACT_THRESHOLD = 25
 
-# the system prompt asks for this character at the end of each answer, so we can detect truncation
+# The system prompt asks for this stop character at the end of each answer, so we can detect truncation.
+# Only needed for llama models, this behaviour needs to be enabled for the model by setting "stopChar":true in providers.json
 STOP_CHAR = '⏎'
 
-# shown in place of a code block while it is still streaming in
-HELD_TEXT = '… code'
-
-GREEN   = '\033[92m'
-YELLOW  = '\033[33m'
-CYAN    = '\033[36m'
-BR_CYAN = '\033[96m'
-RED     = '\033[31m'
-DK_GREY = '\033[90m'
-COL_END = '\033[0m'
+WHITE     = '\033[37m'
+GREEN     = '\033[92m'
+YELLOW    = '\033[33m'
+BR_YELLOW = '\033[93m'
+CYAN      = '\033[36m'
+BR_CYAN   = '\033[96m'
+RED       = '\033[31m'
+DK_GREY   = '\033[90m'
+COL_END   = '\033[0m'
 
 
 # MCP server config, read from mcp.json file at startup
@@ -63,10 +54,171 @@ mcp_tools: list[tuple[str, Tool]] = []
 
 _mcp_tools_lock = threading.Lock()
 
+# providers config, read from providers.json at startup and on /model command
+# provider name -> provider config
+providers_config: dict[str, dict] = {}
+
+# default model, as defined in providers config
+default_model_ref: str | None = None
+# model to use for compaction, as defined in providers config
+compaction_model_ref: str | None = None
+
 # the current working directory, changed with the /cd command. MCP tool calls are constrained to it.
 working_dir: str = os.path.realpath(os.getcwd())
 
 CWD_PLACEHOLDER = '${cwd}'
+ENV_PLACEHOLDER = re.compile(r'\$\{(\w+)\}')
+
+
+# ---------- Model providers --------------------------------------------------------
+
+
+def _validate_providers_config(config) -> str | None:
+  """Check the structure of a providers.json config. Returns an error message, or None if valid."""
+  if not isinstance(config, dict):
+    return 'top level must be an object'
+  for key in ('defaultModel', 'compactionModel'):
+    if key in config and not (isinstance(config[key], str) and config[key]):
+      return f"'{key}' must be a non-empty string"
+  providers = config.get('providers')
+  if not isinstance(providers, dict) or not providers:
+    return "'providers' must be a non-empty object"
+  for pname, provider in providers.items():
+    if not pname or '/' in pname:
+      return f"invalid provider name '{pname}' (must not be empty or contain '/')"
+    if not isinstance(provider, dict):
+      return f"provider '{pname}' must be an object"
+    if not (isinstance(provider.get('baseUrl'), str) and provider['baseUrl']):
+      return f"provider '{pname}': 'baseUrl' must be a non-empty string"
+    if 'apiKey' in provider and not (isinstance(provider['apiKey'], str) and provider['apiKey']):
+      return f"provider '{pname}': 'apiKey' must be a non-empty string"
+    models = provider.get('models')
+    if not isinstance(models, list) or not models:
+      return f"provider '{pname}': 'models' must be a non-empty list"
+    seen = set()
+    for model in models:
+      if not isinstance(model, dict):
+        return f"provider '{pname}': each model must be an object"
+      for key in ('name', 'id'):
+        if not (isinstance(model.get(key), str) and model[key]):
+          return f"provider '{pname}': each model needs a non-empty '{key}'"
+      if '/' in model['name']:
+        return f"provider '{pname}': model name '{model['name']}' must not contain '/'"
+      if model['name'].lower() in seen:
+        return f"provider '{pname}': duplicate model name '{model['name']}'"
+      seen.add(model['name'].lower())
+      for key in ('tools', 'stopChar'):
+        if key in model and not isinstance(model[key], bool):
+          return f"model '{pname}/{model['name']}': '{key}' must be true or false"
+      if 'maxTokens' in model and (isinstance(model['maxTokens'], bool) or not isinstance(model['maxTokens'], int) or model['maxTokens'] < 1):
+        return f"model '{pname}/{model['name']}': 'maxTokens' must be a positive integer"
+      if 'extraParams' in model and not isinstance(model['extraParams'], dict):
+        return f"model '{pname}/{model['name']}': 'extraParams' must be an object"
+  return None
+
+def find_model(query: str, providers: dict | None = None) -> tuple[tuple[str, dict] | None, str | None]:
+  """Look up a model by 'provider/name', or by bare 'name' if it is unique across providers.
+  Returns ((provider_name, model), None) or (None, error message).
+  """
+  providers = providers_config if providers is None else providers
+  query = query.strip().lower()
+  if '/' in query:
+    provider_query, model_query = query.split('/', 1)
+  else:
+    provider_query, model_query = None, query
+    
+  # find matches for provider and model
+  matches: list[tuple[str, dict]] = []
+  for provider_name, provider in providers.items():
+    if provider_query is None or provider_name.lower() == provider_query:
+        for model in provider['models']:
+            if model['name'].lower() == model_query:
+                matches.append((provider_name, model))
+
+  if not matches:
+    return None, f"Unknown model '{model_query}'."
+  if len(matches) > 1:
+    options = ', '.join(f'{pname}/{model["name"]}' for pname, model in matches)
+    return None, f"Model name '{model_query}' is ambiguous. Use one of: {options}"
+  return matches[0], None
+
+def _missing_env_vars(provider: dict) -> list[str]:
+  """Returns list of any unset env vars in a provider's config.
+  Looks for ${VAR} in the baseUrl or apiKey settings.
+  """
+  names = ENV_PLACEHOLDER.findall(provider['baseUrl']) + ENV_PLACEHOLDER.findall(provider.get('apiKey') or '')
+  return [name for name in dict.fromkeys(names) if not os.environ.get(name)]
+
+def _interpolate_env(value: str) -> str:
+  return ENV_PLACEHOLDER.sub(lambda m: os.environ[m.group(1)], value)
+
+def resolve_model(model_query: str) -> tuple[dict | None, str | None]:
+  """Looks up a model and resolves it into a dict containing all required model parameters.
+  Interpolates any env vars specified in the config.
+  Returns (model config, None) if successful or (None, error message) if model could not be fully resolved.
+  """
+  found, err = find_model(model_query)
+  if err:
+    return None, err
+  pname, model = found
+  provider = providers_config[pname]
+  missing = _missing_env_vars(provider)
+  if missing:
+    return None, f"Provider '{pname}' needs env var {', '.join(missing)} to be set."
+  base_url = _interpolate_env(provider['baseUrl'])
+  return {
+    'ref': f'{pname}/{model["name"]}',
+    'id': model['id'],
+    'url': base_url.rstrip('/') + '/chat/completions',
+    'api_key': _interpolate_env(provider['apiKey']) if provider.get('apiKey') else None,
+    'tools': model.get('tools', True),
+    'stop_char': model.get('stopChar', False),
+    'max_tokens': model.get('maxTokens', DEFAULT_MAX_TOKENS),
+    'extra_params': dict(model.get('extraParams') or {}),
+  }, None
+
+def available_models() -> dict[str, list[str]]:
+  """Models grouped by provider, excluding providers whose env vars are not set."""
+  return {
+    pname: [f'{pname}/{model["name"]}' for model in provider['models']]
+    for pname, provider in providers_config.items() if not _missing_env_vars(provider)
+  }
+
+def load_providers_config() -> str | None:
+  """Read the providers config from json file. Returns an error message on failure, in which case any
+  previously loaded config is left unchanged."""
+  global providers_config, default_model_ref, compaction_model_ref
+  # config path should be in same dir as this script
+  path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'providers.json')
+  try:
+    with open(path, 'r') as f:
+      config = json.load(f)
+  except FileNotFoundError:
+    return f'Providers config file not found: {path}. Copy providers.json.example to providers.json and edit it.'
+  except json.JSONDecodeError as err:
+    return f'Providers config file {path} does not contain valid JSON: {err}'
+  err = _validate_providers_config(config)
+  if err:
+    return f'Invalid providers config in {path}: {err}'
+  for key in ('defaultModel', 'compactionModel'):
+    if key in config:
+      _, err = find_model(config[key], config['providers'])
+      if err:
+        return f"Invalid providers config in {path}: '{key}': {err}"
+  providers_config = config['providers']
+  default_model_ref = config.get('defaultModel')
+  compaction_model_ref = config.get('compactionModel')
+  return None
+
+def initial_model_ref() -> str:
+  """The model to use at startup when none is given: defaultModel, else the first model listed."""
+  if default_model_ref:
+    return default_model_ref
+  provider_name, provider = next(iter(providers_config.items()))
+  return f'{provider_name}/{provider["models"][0]["name"]}'
+
+
+# ---------- MCP tools---------------------------------------------------------
 
 def _resolve_mcp_config(config: dict) -> dict:
   """Return a copy of a mcp server config with the ${cwd} placeholder replaced by the working directory."""
@@ -204,21 +356,6 @@ def load_mcp_config() -> dict:
       else:
         mcp_server_config[server_name] = server_cfg
 
-
-def get_creds() -> dict[str,str]:
-  cloudFlareAccount = os.environ.get('CLOUDFLARE_ACCOUNT')
-  if cloudFlareAccount == None:
-    print('You need to set CLOUDFLARE_ACCOUNT env var with your account ID.')
-    exit(1)
-  
-  apiToken = os.environ.get('CLOUDFLARE_API_TOKEN')
-  if apiToken == None:
-    print('You need to set CLOUDFLARE_API_TOKEN with your CloudFlare Workers AI API token.')
-    exit(1)
-
-  creds = { 'account': cloudFlareAccount, 'token': apiToken }
-  return creds
-
 def get_tools() -> list[dict]:
   """Append any tools discovered from the connected MCP server, converted to
   the OpenAI-compatible function-calling schema.
@@ -314,6 +451,8 @@ def run_tool(tool_function, tool_args) -> dict:
     return { 'error': str(err) }
 
 
+# ---------- LLM interface ----------------------------------------------------
+
 def as_text(value) -> str | None:
   """Helper to return value as a string.
 
@@ -337,7 +476,7 @@ def raise_for_bad_response(response):
 def synchronous_llm_request(creds: dict[str, str], model: str, payload: dict[str, str]):
   """Send a request to cloudflare workers AI and wait for complete reponse (only used for images)."""
   urlTemplate = 'https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{cf_model}'
-  url = urlTemplate.format(account=creds['account'], cf_model=MODELS[model]['name'])
+  url = urlTemplate.format(account=creds['account'], cf_model=model)
   hdrs = {'Authorization': 'Bearer '+ creds['token']}
 
   try:
@@ -359,20 +498,21 @@ def synchronous_llm_request(creds: dict[str, str], model: str, payload: dict[str
 
   return answer
 
-def streaming_llm_request(creds: dict[str, str], model: str, payload: dict, on_text, on_reasoning):
-  """Send a request to the OpenAI-compatible chat completions endpoint and receive server-sent event (SSE) 
+def streaming_llm_request(model: dict, payload: dict, on_text, on_reasoning):
+  """Send a request to the model's OpenAI-compatible chat completions endpoint and receive server-sent event (SSE) 
   stream with incremental response. Response deltas are passed to callbacks for rendering as they come in.
   """
   on_text = on_text or (lambda _: None)
   on_reasoning = on_reasoning or (lambda _: None)
-  url = 'https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1/chat/completions'.format(account=creds['account'])
-  hdrs = { 'Authorization': 'Bearer ' + creds['token'], 'Accept': 'text/event-stream' }
-  payload = { **payload, 'model': MODELS[model]['name'], 'stream': True }
+  url = model['url']
+  hdrs = { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' }
+  if model['api_key']:
+    hdrs['Authorization'] = 'Bearer ' + model['api_key']
+  payload = { **payload, 'model': model['id'], 'stream': True }
 
-  schema = MODELS[model]['schema']
   answer = ''
   reasoning = ''
-  # the key used in the model api for reasoning (varies between models)
+  # the key used in the model api for reasoning, use this as default but we'll change it if model uses something different
   reasoning_key = 'reasoning_content'
   finish_reason = None
   # tool call fragments, keyed by their index in the response, accumulated across chunks
@@ -409,8 +549,8 @@ def streaming_llm_request(creds: dict[str, str], model: str, payload: dict, on_t
           answer += text
           on_text(text)
 
-        # some models have 'reasoning', others have 'reasoning_content'
-        for key in ('reasoning_content', 'reasoning'):
+        # some models have 'reasoning', others have 'reasoning_content', claude has 'reasoning_text'
+        for key in ('reasoning_content', 'reasoning', 'reasoning_text'):
           thinking = as_text(delta.get(key)) or ''
           if thinking:
             # remember which key this model uses, so we can echo it back when making tool calls
@@ -455,42 +595,51 @@ def streaming_llm_request(creds: dict[str, str], model: str, payload: dict, on_t
     for index, frag in sorted(tool_frags.items()) if frag['name']
   ]
 
-  if schema == 'llama':
+  if model['stop_char']:
     # our system prompt asks to append special stop char, so if it's not there then response is (probably) truncated
     truncated = STOP_CHAR not in answer[-10:] and len(answer) > 800
     # strip the stop char from the answer
     answer = answer.rstrip().removesuffix(STOP_CHAR).rstrip()
   else:
-    # openai models report truncation as either 'model_length' or 'length'
+    # model should report truncation as either 'model_length' or 'length'
     truncated = finish_reason in ('length', 'model_length')
 
   return answer, reasoning, reasoning_key, truncated, tool_calls
 
-def prompt_llm(creds: dict[str, str], model: str, messages: list[dict[str, str]], on_text=None, on_reasoning=None):
+def prompt_llm(model: dict, messages: list[dict[str, str]], on_text=None, on_reasoning=None):
   payload = { 
-    'messages': messages
+    'messages': messages,
+    'max_tokens': model['max_tokens']
   }
 
-  if MODELS[model]['schema'] == 'openai':
-    # assuming all our 'openai' type models support tool calling
+  if model['tools']:
+    # model supports MCP tool calling
     tools = get_tools()
     if tools:
       payload['tools'] = tools
-    # set generous truncation limit (unlike llama, we don't expect early truncation)
-    payload['max_tokens'] = 2048
 
-  # all our chat models support streaming
-  result = streaming_llm_request(creds, model, payload, on_text, on_reasoning)
+  # merge any per-model extra parameters (e.g. reasoning_effort) from providers.json
+  payload.update(model.get('extra_params') or {})
+
+  # assume all our models support streaming
+  result = streaming_llm_request(model, payload, on_text, on_reasoning)
   if result is None:
     return '','','reasoning_content',False,[]
   return result
 
-def get_summary(creds: dict[str, str], messages: list[dict[str, str]]):
-  """Summarise the conversation history, using a smaller model."""
+def get_summary(current_model: dict, messages: list[dict[str, str]]):
+  """Summarise the conversation history, using the configured compaction model (a smaller one), or else the current model."""
   system_message = { 'role': 'system', 'content': 'You are a concise chat bot' }
   user_message = { 'role': 'user', 'content': 'Condense the conversation history into a brief summary (100 words or less) that captures the essential information and context, focussing mainly on details provided by the user' }
   messages = [system_message] + messages + [user_message]
-  answer, *_ = prompt_llm(creds, 'llama-small', messages)
+  model = current_model
+  if compaction_model_ref:
+    compaction_model, err = resolve_model(compaction_model_ref)
+    if err:
+      print(f'{YELLOW}Compaction model unavailable ({err}) - using {current_model["ref"]}.{COL_END}')
+    else:
+      model = compaction_model
+  answer, *_ = prompt_llm(model, messages)
   return answer
 
 # ---------- Markdown handling ------------------------------------------------
@@ -667,7 +816,6 @@ def split_markdown_blocks(text: str) -> tuple[list[str], str]:
 def has_open_fence(text: str) -> bool:
   return sum(1 for line in text.split('\n') if line.lstrip().startswith('```')) % 2 == 1
 
-# -----------------------------------------------------------------------------
 
 class StreamPrinter:
   """Prints text deltas as they arrive. Each time a markdown block is completed its
@@ -739,7 +887,9 @@ class StreamPrinter:
     if blocks:
       self.rendered = True
     self.pending = remainder
-    self._write(f'{DK_GREY}{HELD_TEXT}{COL_END}', HELD_TEXT)
+    # show placeholder text while code block is still streaming in
+    codePlaceholderText = '… code'
+    self._write(f'{DK_GREY}{codePlaceholderText}{COL_END}', codePlaceholderText)
     self.held = True
     return True
 
@@ -790,12 +940,12 @@ class StreamPrinter:
       sys.stdout.write('\n')
     sys.stdout.flush()
 
-# ----------------------------------------------------------------------------
+
+# ---------- Agent loop and context management --------------------------------
 
 class Chat:
-  def __init__(self, initial_model: str):
+  def __init__(self, initial_model: dict):
     self.conversation = []
-    self.creds = {}
     self.model = initial_model
     self.done = False
     self.session = PromptSession(
@@ -806,7 +956,7 @@ class Chat:
   def _system_message(self):
     main_clause = "You are a helpful assistant called Bob. Please answer questions briefly and professionally, without asking follow up questions. Format all responses using markdown. Don't use markdown tables with more than 4 columns."
     stop_clause = f" You must finish each answer with a '{STOP_CHAR}' stop character."
-    prompt = main_clause + (stop_clause if (MODELS[self.model]['schema'] == 'llama') else '')
+    prompt = main_clause + (stop_clause if self.model['stop_char'] else '')
     if mcp_tools:
       prompt += f" The current working directory is {working_dir}. You will be asked to confirm any tool calls that are outside the working directory."
     return {
@@ -815,7 +965,6 @@ class Chat:
     }
 
   def start(self, initial_prompt: str, one_shot: bool):
-    self.creds = get_creds()
     self.conversation.append(self._system_message())
     prompt = initial_prompt
 
@@ -849,7 +998,7 @@ class Chat:
         self.conversation.append({ 'role': 'user', 'content': prompt })
 
       printer = StreamPrinter()
-      answer, reasoning, reasoning_key, truncated, tool_calls = prompt_llm(self.creds, self.model, self.conversation, printer.on_text, printer.on_reasoning)
+      answer, reasoning, reasoning_key, truncated, tool_calls = prompt_llm(self.model, self.conversation, printer.on_text, printer.on_reasoning)
       printer.finish()
       
       if tool_calls:
@@ -860,11 +1009,15 @@ class Chat:
           assistant_message[reasoning_key] = reasoning
         self.conversation.append(assistant_message)
         for tc in tool_calls:
-          fn = tc['function']['name']
-          args = json.loads(tc['function']['arguments'])
-          print(f"{DK_GREY}Calling tool: {fn.replace("__", " ")} {args}{COL_END}")
-          tool_result = run_tool(fn, args) 
-          self.conversation.append({ 'role': 'tool', 'tool_call_id': tc['id'], 'name': fn, 'content': json.dumps(tool_result) })
+          try:
+            fn = tc['function']['name']
+            args = json.loads(tc['function']['arguments'])
+            print(f"{DK_GREY}Calling tool: {fn.replace("__", " ")} {args}{COL_END}")
+            tool_result = run_tool(fn, args) 
+            self.conversation.append({ 'role': 'tool', 'tool_call_id': tc['id'], 'name': fn, 'content': json.dumps(tool_result) })
+          except json.JSONDecodeError:
+            print(f'{RED}Unexpected tool call received {tc['function']} {tc} {COL_END}')
+            # TODO handle error
         ask_prompt = False
         continue
       
@@ -934,28 +1087,36 @@ class Chat:
     # the index which we compact to
     compaction_index = conv_len - MIN_MESSAGES
     # keeping initial system prompt, summarise oldest messages
-    summary = get_summary(self.creds, self.conversation[1:compaction_index])
+    summary = get_summary(self.model, self.conversation[1:compaction_index])
     summary_message = { 'role': 'assistant', 'content': summary }
     self.conversation = [self._system_message()] + [summary_message] + self.conversation[compaction_index:]
-    print(self.conversation)
     print(f'{BR_CYAN}Conversation compacted.{COL_END}')
 
+  def _print_models(self):
+    print(f'{BR_CYAN}Current model: {WHITE}{self.model["ref"]}{COL_END}')
+    print(f'{BR_CYAN}Available models:{COL_END}')
+    for pname, refs in available_models().items():
+      print(f'{BR_YELLOW}  {pname}/\n{WHITE}    {"\n    ".join(ref.split("/", 1)[1] for ref in refs)}{COL_END}')
+
   def set_model(self, cmd_args):
-    chat_models = [key for key, value in MODELS.items() if value['schema'] != 'image_description']
+    # reload providers config so any edits or env var changes can take effect
+    err = load_providers_config()
+    if err:
+      print(f'{RED}{err}{COL_END}')
+      print(f'{YELLOW}Using previously loaded providers config.{COL_END}')
     if len(cmd_args)==0:
-      print(f'{BR_CYAN}Current model: {self.model}{COL_END}')
-      print(f'{BR_CYAN}Available models:{COL_END}')
-      for model in chat_models:
-          print(f'{BR_CYAN}  {model}{COL_END}')
-    elif cmd_args[0].lower() not in chat_models:
-      print(f'{BR_CYAN}Invalid model name.{COL_END}')
-      print(f'{BR_CYAN}Available models: {", ".join(chat_models)}{COL_END}')
-    else:
-      self.model = cmd_args[0].lower()
-      if len(self.conversation) > 0:
-        # system message can be model dependent, so update it
-        self.conversation[0] = self._system_message()
-      print(f'{BR_CYAN}Model changed to: {self.model}{COL_END}')
+      self._print_models()
+      return
+    model, err = resolve_model(cmd_args[0])
+    if err:
+      print(f'{RED}{err}{COL_END}')
+      self._print_models()
+      return
+    self.model = model
+    if len(self.conversation) > 0:
+      # system message can be model dependent, so update it
+      self.conversation[0] = self._system_message()
+    print(f'{BR_CYAN}Model changed to: {self.model["ref"]}{COL_END}')
 
   def change_dir(self, cmd_args):
     global working_dir
@@ -1000,6 +1161,7 @@ class Chat:
       
 
 def image_to_text(prompt: str, image_filename: str, one_shot: bool):
+  """image-to-text is a special case. It always uses a specific Workers AI model via a native endpoint"""
   if len(prompt)==0:
     prompt = f'Please describe the image in the attached file {image_filename}'
   with open(image_filename, "rb") as file:
@@ -1010,9 +1172,18 @@ def image_to_text(prompt: str, image_filename: str, one_shot: bool):
       "max_tokens": 1024,
     }
 
-  creds = get_creds()
-  model = 'llava'
-  answer = synchronous_llm_request(creds, model, payload)
+  IMAGE_MODEL = '@cf/llava-hf/llava-1.5-7b-hf'
+  cloudFlareAccount = os.environ.get('CLOUDFLARE_ACCOUNT')
+  if cloudFlareAccount == None:
+    print('You need to set CLOUDFLARE_ACCOUNT env var with your account ID.')
+    exit(1)
+  apiToken = os.environ.get('CLOUDFLARE_API_TOKEN')
+  if apiToken == None:
+    print('You need to set CLOUDFLARE_API_TOKEN with your CloudFlare Workers AI API token.')
+    exit(1)
+  creds = { 'account': cloudFlareAccount, 'token': apiToken }
+
+  answer = synchronous_llm_request(creds, IMAGE_MODEL, payload)
   if len(answer):
     print(render_markdown(answer))
 
@@ -1021,9 +1192,8 @@ try:
   parser = argparse.ArgumentParser(description='Ask: your personal command line chatbot')
   parser.add_argument('text', type=str, nargs='*', default=[], help='initial question to ask.')
   parser.add_argument('-q', '--quick', action='store_true', help='quick mode. Ask a single question then exit. If not set, defaults to conversation mode.')
-  chat_models = [key for key, value in MODELS.items() if value['schema'] != 'image_description']
-  parser.add_argument('-m', '--model', type=str, default='gpt', choices=chat_models,  help='choose which LLM to use for chat. Defaults to gpt model.')
-  parser.add_argument('-i', '--image', type=str, default='',  help='path to an image file, for image-to-text inference (using llava model).')
+  parser.add_argument('-m', '--model', type=str, default=None, metavar='MODEL', help='choose which model to use. Models are defined in providers.json. Model should be specified as <provider>/<model-name> or just <model-name> if unique. Defaults to defaultModel from providers.json, or the first model listed.')
+  parser.add_argument('-i', '--image', type=str, default='',  help='Path to an image file, for image-to-text inference (using llava model).')
   args = parser.parse_args()
   # take any command line text
   prompt = ' '.join(args.text)
@@ -1035,9 +1205,17 @@ try:
       argparse.ArgumentParser().error(f"Image file '{args.image}' not found.")
     image_to_text(prompt, args.image, args.quick)
   else:
+    err = load_providers_config()
+    if err:
+      print(f'{RED}{err}{COL_END}')
+      sys.exit(1)
+    model, err = resolve_model(args.model or initial_model_ref())
+    if err:
+      print(f'{RED}{err}{COL_END}')
+      sys.exit(1)
     load_mcp_config()
     connect_mcp_servers()
-    chat = Chat(args.model)
+    chat = Chat(model)
     chat.start(prompt, args.quick)
 except (KeyboardInterrupt, EOFError):
   print(YELLOW + '\nExiting...' + COL_END + '\n')
