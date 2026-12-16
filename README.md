@@ -1,15 +1,17 @@
-# Ask: simple command line AI chatbot
+# Hans
 
 ## Overview
 
-This is a lightweight command-line LLM client.
+**Hans is a lightweight command-line LLM client.**
+
+Named after the seemingly clever horse.
 It can be used as a coding assistant or general chatbot.
 
 It supports:
 * multiple inference providers (e.g. CloudFlare Workers AI, AWS Bedrock, OpenRouter)
 * any model that has an OpenAI-compatible chat completions endpoint
 * authentication via API token only (not OAuth)
-* rendering of markdown responses, with code highlighting
+* rendering of markdown responses, with syntax highlighting
 * streaming
 * reasoning
 * context management, auto-compaction
@@ -24,8 +26,7 @@ It supports:
 
 ## Setup
 
-
-Install required python libs. e.g. using venv:
+Install required Python libraries, e.g. using venv:
 
 ```bash
 python3 -m venv ./myenv
@@ -44,13 +45,13 @@ For example, for the CloudFlare provider:
 ## Usage
 
 ```bash
-./ask.py --help
+./hans.py --help
 ```
 
 ### Conversation mode
 
 ```bash
-./ask.py
+./hans.py
 ```
 
 By default, conversation mode is used. In conversation mode, it will continuously prompt the user for input, building up the conversation context.
@@ -58,7 +59,7 @@ By default, conversation mode is used. In conversation mode, it will continuousl
 ### Quick mode
 
 ```bash
-./ask.py -q
+./hans.py -q
 ```
 If -q is given, then quick mode is used, where it prompts the LLM once then exits.
 
@@ -67,19 +68,19 @@ If -q is given, then quick mode is used, where it prompts the LLM once then exit
 You can provide your prompt text as a command line argument. For example:
 
 ```bash
-./ask.py -q Tell me a joke
+./hans.py -q Tell me about horses
 ```
 
 You can also pipe in a prompt from another command. For example:
 
 ```bash
-echo "Why is the sky blue?" | ./ask.py -q
+echo "What colour is the sky?" | ./hans.py -q
 ```
 
 And you can combine command line arguments with file redirected to stdin:
 
 ```bash
-./ask.py Please can you review this code < stuff.js
+./hans.py Please can you solve this mathematical problem < maths.txt
 ```
 
 ### Image to text mode
@@ -87,13 +88,13 @@ And you can combine command line arguments with file redirected to stdin:
 Use the -i option for image-to-text inference. In this mode, the CloudFlare Workers AI, llava model is used, so you will need to set the CLOUDFLARE_ACCOUNT and CLOUDFLARE_API_TOKEN environment variables.
 
 ```bash
-./ask.py -i cat.png 
+./hans.py -i horse.png 
 ```
 
 You can provide your own prompt for a more specific description:
 
 ```bash
-./ask.py -i vinyl.jpg Please extract the artist, title and record label
+./hans.py -i vinyl.jpg Please extract the artist, title and record label
 ```
 
 ### Prompt commands
@@ -132,7 +133,7 @@ Top-level settings (both optional):
 
 You can specify which model to use on startup, rather than using the default model:
 ```bash
-./ask.py --model=cloudflare/gpt-oss-120b
+./hans.py --model=cloudflare/gpt-oss-120b
 ```
 
 You can change model during use with the `/model` command.

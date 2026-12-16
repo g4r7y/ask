@@ -36,7 +36,9 @@ AUTO_COMPACT_THRESHOLD = 25
 STOP_CHAR = '⏎'
 
 WHITE     = '\033[37m'
-GREEN     = '\033[92m'
+BR_WHITE  = '\033[97m'
+GREEN     = '\033[32m'
+BR_GREEN  = '\033[92m'
 YELLOW    = '\033[33m'
 BR_YELLOW = '\033[93m'
 CYAN      = '\033[36m'
@@ -414,7 +416,7 @@ def approve_tool_call(tool_function: str, tool_args: dict) -> bool:
   if tool_function in allowed_tools and not outside:
     return True
   print(f"{CYAN}Tool call requested: {tool_function.replace('__', ' ')}{COL_END}")
-  print(f"{DK_GREY}{json.dumps(tool_args, indent=2, ensure_ascii=False)}{COL_END}")
+  print(f"{YELLOW}{json.dumps(tool_args, indent=2, ensure_ascii=False)}{COL_END}")
   if outside:
     print(f"{YELLOW}Warning: outside the working directory ({working_dir}): {', '.join(outside)}{COL_END}")
     options = '[y]es / [n]o'
@@ -998,7 +1000,7 @@ class Chat:
     self.done = False
     self._reset_usage()
     self.session = PromptSession(
-        ANSI(f"{GREEN}Ask: "),
+        ANSI(f"{BR_GREEN}>>> "),
         multiline=False # change to True if we want to allow CR in input
     )
 
@@ -1052,7 +1054,7 @@ class Chat:
       print(f"{YELLOW}⚠ {total['unreported']} requests did not report usage – totals are partial.{COL_END}")
 
   def _system_message(self):
-    main_clause = "You are a helpful assistant called Bob. Please answer questions briefly and professionally, without asking follow up questions. Format all responses using markdown. Don't use markdown tables with more than 4 columns."
+    main_clause = "You are a helpful assistant called Hans. Please answer questions briefly and professionally, without asking follow up questions. Format all responses using markdown. Don't use markdown tables with more than 4 columns."
     stop_clause = f" You must finish each answer with a '{STOP_CHAR}' stop character."
     prompt = main_clause + (stop_clause if self.model['stop_char'] else '')
     if mcp_tools:
@@ -1327,7 +1329,7 @@ def image_to_text(prompt: str, image_filename: str, one_shot: bool):
 
 
 try:
-  parser = argparse.ArgumentParser(description='Ask: your personal command line chatbot')
+  parser = argparse.ArgumentParser(description=f'Hans: your command line AI assistant 🐴')
   parser.add_argument('text', type=str, nargs='*', default=[], help='initial question to ask.')
   parser.add_argument('-q', '--quick', action='store_true', help='quick mode. Ask a single question then exit. If not set, defaults to conversation mode.')
   parser.add_argument('-m', '--model', type=str, default=None, metavar='MODEL', help='choose which model to use. Models are defined in providers.json. Model should be specified as <provider>/<model-name> or just <model-name> if unique. Defaults to defaultModel from providers.json, or the first model listed.')
