@@ -978,6 +978,10 @@ class Chat:
     # tracks the conversation message index where tool_calls started, so tool calls can be pruned afterwards
     tool_call_start = None
 
+    # limits consecutive turns with tool call errors, so a model can't loop forever
+    bad_tool_calls = 0
+    TOOL_ERROR_LIMIT = 3
+
     if len(prompt):
       self.conversation.append({ 'role': 'user', 'content': prompt })
       ask_prompt = False
@@ -995,6 +999,7 @@ class Chat:
           ask_prompt = True
           continue
           
+        bad_tool_calls = 0
         self.conversation.append({ 'role': 'user', 'content': prompt })
 
       printer = StreamPrinter()
@@ -1008,16 +1013,37 @@ class Chat:
         if reasoning: # add chain-of-thought to assistant message - needed for tool calls next time round
           assistant_message[reasoning_key] = reasoning
         self.conversation.append(assistant_message)
+        turn_had_bad_call = False
         for tc in tool_calls:
+          fn = tc['function']['name']
+          raw_args = tc['function'].get('arguments') or '{}'  # some models send '' for no-arg tools
           try:
-            fn = tc['function']['name']
-            args = json.loads(tc['function']['arguments'])
-            print(f"{DK_GREY}Calling tool: {fn.replace("__", " ")} {args}{COL_END}")
-            tool_result = run_tool(fn, args) 
-            self.conversation.append({ 'role': 'tool', 'tool_call_id': tc['id'], 'name': fn, 'content': json.dumps(tool_result) })
-          except json.JSONDecodeError:
-            print(f'{RED}Unexpected tool call received {tc['function']} {tc} {COL_END}')
-            # TODO handle error
+            args = json.loads(raw_args)
+            if not isinstance(args, dict):
+              raise ValueError('arguments must be a JSON object')
+          except (json.JSONDecodeError, ValueError) as err:
+            # model gave invalid tool arguments, so reply with an error result so the model can retry
+            turn_had_bad_call = True
+            print(f'{RED}Invalid arguments for tool {fn}: {err}{COL_END}')
+            hint = ' The arguments appear to have been truncated, use smaller inputs.' if truncated else ''
+            content = json.dumps({ 'error': f'Invalid JSON arguments: {err}. Received: {raw_args[:500]}.{hint} '
+                                            'Retry the call with valid JSON arguments.' })
+          else:
+            print(f"{DK_GREY}Calling tool: {fn.replace('__', ' ')} {args}{COL_END}")
+            content = json.dumps(run_tool(fn, args))
+          self.conversation.append({ 'role': 'tool', 'tool_call_id': tc['id'], 'name': fn, 'content': content })
+
+        bad_tool_calls = bad_tool_calls + 1 if turn_had_bad_call else 0
+        if bad_tool_calls >= TOOL_ERROR_LIMIT:
+          print(f'{RED}Too many invalid tool calls, giving up.{COL_END}')
+          self.conversation = self.conversation[:tool_call_start]
+          tool_call_start = None
+          bad_tool_calls = 0
+          if one_shot:
+            exit()
+          ask_prompt = True
+          continue
+
         ask_prompt = False
         continue
       
@@ -1096,7 +1122,8 @@ class Chat:
     print(f'{BR_CYAN}Current model: {WHITE}{self.model["ref"]}{COL_END}')
     print(f'{BR_CYAN}Available models:{COL_END}')
     for pname, refs in available_models().items():
-      print(f'{BR_YELLOW}  {pname}/\n{WHITE}    {"\n    ".join(ref.split("/", 1)[1] for ref in refs)}{COL_END}')
+      model_list = '\n    '.join(ref.split('/', 1)[1] for ref in refs)
+      print(f'{BR_YELLOW}  {pname}/\n{WHITE}    {model_list}{COL_END}')
 
   def set_model(self, cmd_args):
     # reload providers config so any edits or env var changes can take effect
@@ -1156,7 +1183,8 @@ class Chat:
       else:
         handler(cmd_parts[1:])
     else:
-      print(f'{BR_CYAN}Available commands: \n/{"\n/".join(commands.keys())}{COL_END}')
+      command_list = '\n/'.join(commands.keys())
+      print(f'{BR_CYAN}Available commands: \n/{command_list}{COL_END}')
     print('')
       
 

@@ -18,7 +18,7 @@ It supports:
 
 ## Requirements
 
-* Python 3.12+
+* Python 3.x
 * An account and API key with at least one provider, e.g. CloudFlare with Workers AI API enabled
 
 ## Setup
