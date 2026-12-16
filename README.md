@@ -2,19 +2,27 @@
 
 ## Overview
 
-This script provides a command line LLM chatbot using CloudFlare Workers AI.
+This is a lightweight command-line LLM client.
+It can be used as a coding assistant or general chatbot.
+
+It supports:
+* multiple inference providers (e.g. CloudFlare Workers AI, AWS Bedrock, OpenRouter)
+* any model that has an OpenAI-compatible chat completions endpoint
+* authentication via API token only (not OAuth)
+* rendering of markdown responses, with code highlighting
+* streaming
+* reasoning
+* context management, auto-compaction
+* MCP tool calling
+* permission setting for tool calls
 
 ## Requirements
 
-* Python 3.x
-* CloudFlare account with Workers AI API enabled
+* Python 3.12+
+* An account and API key with at least one provider, e.g. CloudFlare with Workers AI API enabled
 
 ## Setup
 
-The following environment variables need to be set:
-
-* `CLOUDFLARE_ACCOUNT`: Your CloudFlare account ID
-* `CLOUDFLARE_API_TOKEN`: Your CloudFlare Workers AI API token
 
 Install required python libs. e.g. using venv:
 
@@ -23,6 +31,14 @@ python3 -m venv ./myenv
 source ./myenv/bin/activate
 pip install -r requirements.txt
 ```
+
+Copy `providers.json.example` to `providers.json` and edit it. See [Providers and models](#providers-and-models).
+Copy `mcp.json.example` to `mcp.json` and edit it, if you want to use MCP tools. See [MCP servers](#mcp-servers).
+
+Set the environment variable(s) referenced as `${VAR}` in `baseUrl` and `apiKey` for the providers you use. 
+For example, for the CloudFlare provider:
+* `CLOUDFLARE_ACCOUNT`: Your CloudFlare account ID
+* `CLOUDFLARE_API_TOKEN`: Your CloudFlare Workers AI API token
 
 ## Usage
 
@@ -67,7 +83,7 @@ And you can combine command line arguments with file redirected to stdin:
 
 ### Image to text mode
 
-Use the -i option for image-to-text inference. In this mode, the llava model is used.
+Use the -i option for image-to-text inference. In this mode, the CloudFlare Workers AI, llava model is used, so you will need to set the CLOUDFLARE_ACCOUNT and CLOUDFLARE_API_TOKEN environment variables.
 
 ```bash
 ./ask.py -i cat.png 
@@ -83,29 +99,48 @@ You can provide your own prompt for a more specific description:
 
 Commands can be entered at the chat prompt using the `/` prefix:
 
-* `/cd <dir>`: Change the working directory. No argument shows the current working directory. See [MCP servers](#mcp-servers).
+* `/cd <dir>`: Change the working directory. No argument shows the current working directory. See [file access](#file-system-access)
 * `/clear`: Clear the conversation history and start a new conversation.
 * `/compact`: Compact the conversation history.
-* `/model <model>`: Change the current model. No argument shows current model.
-* `/exit` : Exit.
+* `/model <model>`: Change the current model. No argument shows the current model and the available models.
+* `/quit` : Exit.
   
-## Models
+## Providers and models
 
-You can change model during use with the `/model` command. 
-The supported models are a subset of the open-source models provided by [Workers AI](https://developers.cloudflare.com/workers-ai/models/).
+Providers and their models are defined in `providers.json`, in the same directory as the main script. See the [example providers config](./providers.json.example) to get started.
 
-You can also specify which model to use on startup:
+Provider settings:
+
+* `baseUrl`: the provider's API base URL; `/chat/completions` is appended. `${ENV_VAR}` placeholders are replaced from the environment.
+* `apiKey`: the API key, sent as a Bearer token. Use a `${ENV_VAR}` placeholder to read it from the environment rather than storing it in the file
+* `models`: list of models, each with:
+  * `name`: short name used to select the model (must not contain `/`).
+  * `id`: the model name expected by the API.
+  * `tools` (optional, default `true`): whether the model supports tool calling.
+  * `stopChar` (optional, default `false`): for models that tend to truncate long answers without reporting it (e.g. llama).
+  * `maxTokens` (optional, default 2048): the `max_tokens` limit per response. Increase for reasoning models that use many tokens thinking.
+  * `extraParams` (optional): an object of model-specific parameters to be merged into the request body, e.g. `{"reasoning_effort": "high"}`.
+
+Top-level settings (both optional):
+* `defaultModel`: model to use on startup. Defaults to the first model.
+* `compactionModel`: model to use for compacting the conversation history. Defaults to the current model.
+
+You can specify which model to use on startup, rather than using the default model:
 ```bash
-./ask.py --model=gpt
+./ask.py --model=cloudflare/gpt-oss-120b
 ```
+
+You can change model during use with the `/model` command.
+
+Specify a model using `<provider>/<name>`, or just `<name>` if no other provider has a model with that name.
 
 ## MCP servers
 
-You can configure MCP servers to allow the model to use custom tools, such as file system access, web fetch and code editing. Tool usage is supported by most models.
+You can configure MCP servers to allow the model to use custom tools, such as file system access, web fetch and code editing. Tool usage is supported by most modern LLMs.
 
-To configure your choice of MCP servers and tools, create a `mcp.json` file in the same directory as the main script and add your MCP configuration. The JSON format closely matches Claude Desktop's MCP Server config. See the [example MCP config](./mcp.json.example) to get started. 
+To configure your choice of MCP servers and tools, create a `mcp.json` file in the same directory as the main script and add your MCP configuration. The JSON format closely matches Claude Desktop's MCP Server config. See the [example MCP config](./mcp.json.example) to get started.
 
-You will be asked for permission when a tool call is made. You can also choose to allow or deny all subsequent calls to the same tool.
+You will be asked for permission when a tool call is made. You can choose to allow or deny all subsequent calls to the same tool.
 
 ## File system access
 
