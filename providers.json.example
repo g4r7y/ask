@@ -40,8 +40,8 @@
       "apiKey": "${COPILOT_GITHUB_TOKEN}",
       "models": [
         { "name": "haiku-5.5", "id": "claude-haiku-5.5", "extraParams": { "reasoning_effort": "medium" } },
-        { "name": "sonnet-5.5", "id": "claude-sonnet-5.5", "extraParams": { "reasoning_effort": "medium" }  },
-        { "name": "opus-5.5", "id": "claude-opus-5.5" } 
+        { "name": "sonnet-5.5", "id": "claude-sonnet-5.5", "maxTokens": 8192, "extraParams": { "reasoning_effort": "medium" }  },
+        { "name": "opus-5.5", "id": "claude-opus-5.5", "maxTokens": 8192 } 
       ]
     }
   }

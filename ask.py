@@ -107,7 +107,7 @@ def _validate_providers_config(config) -> str | None:
       if model['name'].lower() in seen:
         return f"provider '{pname}': duplicate model name '{model['name']}'"
       seen.add(model['name'].lower())
-      for key in ('tools', 'stopChar'):
+      for key in ('tools', 'stopChar', 'streamUsage'):
         if key in model and not isinstance(model[key], bool):
           return f"model '{pname}/{model['name']}': '{key}' must be true or false"
       if 'maxTokens' in model and (isinstance(model['maxTokens'], bool) or not isinstance(model['maxTokens'], int) or model['maxTokens'] < 1):
@@ -174,6 +174,7 @@ def resolve_model(model_query: str) -> tuple[dict | None, str | None]:
     'tools': model.get('tools', True),
     'stop_char': model.get('stopChar', False),
     'max_tokens': model.get('maxTokens', DEFAULT_MAX_TOKENS),
+    'stream_usage': model.get('streamUsage', True),
     'extra_params': dict(model.get('extraParams') or {}),
   }, None
 
@@ -463,6 +464,33 @@ def as_text(value) -> str | None:
     return value
   return json.dumps(value)
 
+def _to_int(value) -> int:
+  try:
+    return int(value or 0)
+  except (TypeError, ValueError):
+    return 0
+
+def parse_usage(u: dict | None) -> dict | None:
+  """Build a usage object from an OpenAI-compatible response (or None if there isn't one)."""
+  if not isinstance(u, dict):
+    return None
+  prompt = _to_int(u.get('prompt_tokens', u.get('input_tokens')))
+  completion = _to_int(u.get('completion_tokens', u.get('output_tokens')))
+  prompt_details = u.get('prompt_tokens_details') or u.get('input_tokens_details') or {}
+  completion_details = u.get('completion_tokens_details') or u.get('output_tokens_details') or {}
+
+  reasoning = _to_int(
+     completion_details.get('reasoning_tokens') or completion_details.get('thinking_tokens')
+   )
+
+  return {
+    'prompt': prompt,
+    'completion': completion,
+    'total': _to_int(u.get('total_tokens')) or prompt + completion,
+    'cached': _to_int(prompt_details.get('cached_tokens')) if isinstance(prompt_details, dict) else 0,
+    'reasoning': reasoning
+  }
+
 def raise_for_bad_response(response):
   if not response.ok:
     try:
@@ -509,6 +537,9 @@ def streaming_llm_request(model: dict, payload: dict, on_text, on_reasoning):
   if model['api_key']:
     hdrs['Authorization'] = 'Bearer ' + model['api_key']
   payload = { **payload, 'model': model['id'], 'stream': True }
+  if model.get('stream_usage', True):
+    # without this, OpenAI-style servers don't report token usage in the stream
+    payload['stream_options'] = { 'include_usage': True }
 
   answer = ''
   reasoning = ''
@@ -518,6 +549,8 @@ def streaming_llm_request(model: dict, payload: dict, on_text, on_reasoning):
   # tool call fragments, keyed by their index in the response, accumulated across chunks
   tool_frags: dict[int, dict] = {}
   complete = False
+  # providers may repeat running totals, so keep only the last usage object seen
+  raw_usage = None
 
   try:
     with requests.post(url, headers=hdrs, data=json.dumps(payload), stream=True, timeout=(10, 300)) as response:
@@ -537,6 +570,9 @@ def streaming_llm_request(model: dict, payload: dict, on_text, on_reasoning):
           print(f'Invalid JSON response: {data}')
           continue
 
+        if chunk.get('usage'):
+          raw_usage = chunk['usage']
+          
         choices = chunk.get('choices') or []
         if not choices:
           # final usage-only chunk
@@ -604,7 +640,7 @@ def streaming_llm_request(model: dict, payload: dict, on_text, on_reasoning):
     # model should report truncation as either 'model_length' or 'length'
     truncated = finish_reason in ('length', 'model_length')
 
-  return answer, reasoning, reasoning_key, truncated, tool_calls
+  return answer, reasoning, reasoning_key, truncated, tool_calls, parse_usage(raw_usage)
 
 def prompt_llm(model: dict, messages: list[dict[str, str]], on_text=None, on_reasoning=None):
   payload = { 
@@ -624,7 +660,7 @@ def prompt_llm(model: dict, messages: list[dict[str, str]], on_text=None, on_rea
   # assume all our models support streaming
   result = streaming_llm_request(model, payload, on_text, on_reasoning)
   if result is None:
-    return '','','reasoning_content',False,[]
+    return '','','reasoning_content',False,[],None
   return result
 
 def get_summary(current_model: dict, messages: list[dict[str, str]]):
@@ -639,8 +675,8 @@ def get_summary(current_model: dict, messages: list[dict[str, str]]):
       print(f'{YELLOW}Compaction model unavailable ({err}) - using {current_model["ref"]}.{COL_END}')
     else:
       model = compaction_model
-  answer, *_ = prompt_llm(model, messages)
-  return answer
+  answer, *_, usage = prompt_llm(model, messages)
+  return answer, usage, model['ref']
 
 # ---------- Markdown handling ------------------------------------------------
 
@@ -943,15 +979,77 @@ class StreamPrinter:
 
 # ---------- Agent loop and context management --------------------------------
 
+USAGE_KEYS = ('prompt', 'completion', 'total', 'cached', 'reasoning', 'requests', 'unreported')
+
+def new_usage() -> dict[str, int]:
+  return dict.fromkeys(USAGE_KEYS, 0)
+
+def sum_usage(usages) -> dict[str, int]:
+  total = new_usage()
+  for u in usages:
+    for key in USAGE_KEYS:
+      total[key] += u[key]
+  return total
+
 class Chat:
   def __init__(self, initial_model: dict):
     self.conversation = []
     self.model = initial_model
     self.done = False
+    self._reset_usage()
     self.session = PromptSession(
         ANSI(f"{GREEN}Ask: "),
         multiline=False # change to True if we want to allow CR in input
     )
+
+  def _reset_usage(self):
+    # token usage per model ref, for the whole session
+    self.usage_by_model: dict[str, dict] = {}
+    # token usage of the current user turn, which may span several requests
+    self.turn_usage = new_usage()
+    self.last_prompt_tokens: int | None = None
+
+  def _record_usage(self, usage: dict | None, model_ref: str):
+    """Take the turn usage tokens and increment the usage totals per model"""
+    for target in (self.usage_by_model.setdefault(model_ref, new_usage()), self.turn_usage):
+      target['requests'] += 1
+      # usage is None if the provider didn't report it
+      if usage is None:
+        target['unreported'] += 1
+        continue
+      for key in ('prompt', 'completion', 'total', 'cached', 'reasoning'):
+        target[key] += usage[key]
+    if usage is not None:
+      self.last_prompt_tokens = usage['prompt']
+
+  def _end_turn(self):
+    """Show the tokens used by the user turn that has just finished."""
+    turn = self.turn_usage
+    if sys.stdout.isatty() and turn['requests']:
+      session_total = sum_usage(self.usage_by_model.values())['total']
+      partial = ' (partial, usage not reported)' if turn['unreported'] else ''
+      print(f"{DK_GREY}tokens: {turn['prompt']:,} in · {turn['completion']:,} out · session {session_total:,}{partial}{COL_END}")
+    self.turn_usage = new_usage()
+
+  def show_usage(self):
+    total = sum_usage(self.usage_by_model.values())
+    if not total['requests']:
+      print(f'{BR_CYAN}No requests made yet.{COL_END}')
+      return
+    print(f"{BR_CYAN}Session usage ({total['requests']} {'request' if total['requests'] == 1 else 'requests'}){COL_END}")
+    print(f"{WHITE}")
+    print(f"  input:     {total['prompt']:>10,}  (cached {total['cached']:,})")
+    print(f"  output:    {total['completion']:>10,}  (reasoning {total['reasoning']:,})")
+    print(f"  total:     {total['total']:>10,}")
+    print(f"{COL_END}")
+    if self.last_prompt_tokens is not None:
+      print(f'  last prompt:  {self.last_prompt_tokens:,}')
+    if len(self.usage_by_model) > 1:
+      print(f'{BR_CYAN}By model:{COL_END}')
+      for ref, u in self.usage_by_model.items():
+        print(f"{YELLOW}{ref}:\n{WHITE}  {u['prompt']:>10,} in · {u['completion']:>10,} out · {u['total']:>10,} total ({u['requests']} {'request' if u['requests'] == 1 else 'requests'}){COL_END}")
+    if total['unreported']:
+      print(f"{YELLOW}⚠ {total['unreported']} requests did not report usage – totals are partial.{COL_END}")
 
   def _system_message(self):
     main_clause = "You are a helpful assistant called Bob. Please answer questions briefly and professionally, without asking follow up questions. Format all responses using markdown. Don't use markdown tables with more than 4 columns."
@@ -1000,11 +1098,13 @@ class Chat:
           continue
           
         bad_tool_calls = 0
+        self.turn_usage = new_usage()
         self.conversation.append({ 'role': 'user', 'content': prompt })
 
       printer = StreamPrinter()
-      answer, reasoning, reasoning_key, truncated, tool_calls = prompt_llm(self.model, self.conversation, printer.on_text, printer.on_reasoning)
+      answer, reasoning, reasoning_key, truncated, tool_calls, usage = prompt_llm(self.model, self.conversation, printer.on_text, printer.on_reasoning)
       printer.finish()
+      self._record_usage(usage, self.model['ref'])
       
       if tool_calls:
         if tool_call_start is None:
@@ -1039,6 +1139,7 @@ class Chat:
           self.conversation = self.conversation[:tool_call_start]
           tool_call_start = None
           bad_tool_calls = 0
+          self._end_turn()
           if one_shot:
             exit()
           ask_prompt = True
@@ -1059,6 +1160,7 @@ class Chat:
       if not answer.strip():
         # no answer and no tool calls, so there is nothing to add to the conversation
         print(f'No response, try again.\n')
+        self._end_turn()
         if one_shot:
           exit()
         if truncation_count > 0:
@@ -1071,6 +1173,7 @@ class Chat:
       truncated = truncated and truncation_count < TRUNCATION_LIMIT
 
       if (one_shot and not truncated):
+        self._end_turn()
         exit()
         continue
 
@@ -1097,9 +1200,14 @@ class Chat:
         # compact conversation to reduce token usage
         self.compact()
 
+      if ask_prompt:
+        # the final answer is complete (compaction included), not mid tool loop or continuation
+        self._end_turn()
+
   def clear(self):
     self.conversation = []
     self.conversation.append(self._system_message())
+    self._reset_usage()
     print(f'{BR_CYAN}Conversation cleared.{COL_END}')
 
   def compact(self):
@@ -1113,7 +1221,8 @@ class Chat:
     # the index which we compact to
     compaction_index = conv_len - MIN_MESSAGES
     # keeping initial system prompt, summarise oldest messages
-    summary = get_summary(self.model, self.conversation[1:compaction_index])
+    summary, usage, summary_model_ref = get_summary(self.model, self.conversation[1:compaction_index])
+    self._record_usage(usage, summary_model_ref)
     summary_message = { 'role': 'assistant', 'content': summary }
     self.conversation = [self._system_message()] + [summary_message] + self.conversation[compaction_index:]
     print(f'{BR_CYAN}Conversation compacted.{COL_END}')
@@ -1172,6 +1281,7 @@ class Chat:
       'clear': self.clear,
       'compact': self.compact,
       'model': self.set_model,
+      'usage': self.show_usage,
       'quit': self._quit,
     }
 
@@ -1184,7 +1294,7 @@ class Chat:
         handler(cmd_parts[1:])
     else:
       command_list = '\n/'.join(commands.keys())
-      print(f'{BR_CYAN}Available commands: \n/{command_list}{COL_END}')
+      print(f'{BR_CYAN}Available commands: \n{WHITE}/{command_list}{COL_END}')
     print('')
       
 

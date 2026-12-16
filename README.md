@@ -13,8 +13,9 @@ It supports:
 * streaming
 * reasoning
 * context management, auto-compaction
+* token usage reporting
 * MCP tool calling
-* permission setting for tool calls
+* permissions for tool calls
 
 ## Requirements
 
@@ -103,7 +104,10 @@ Commands can be entered at the chat prompt using the `/` prefix:
 * `/clear`: Clear the conversation history and start a new conversation.
 * `/compact`: Compact the conversation history.
 * `/model <model>`: Change the current model. No argument shows the current model and the available models.
+* `/usage`: Show token usage for the session (totals, and per model if you have switched models). Providers that don't report usage are flagged as partial.
 * `/quit` : Exit.
+
+After each response, a grey line shows the tokens used by that turn (including tool-call rounds and compaction) and the session total. It is hidden when output is piped. Set `ASK_DEBUG_USAGE=1` to print the raw usage object received from the provider.
   
 ## Providers and models
 
@@ -120,6 +124,7 @@ Provider settings:
   * `stopChar` (optional, default `false`): for models that tend to truncate long answers without reporting it (e.g. llama).
   * `maxTokens` (optional, default 2048): the `max_tokens` limit per response. Increase for reasoning models that use many tokens thinking.
   * `extraParams` (optional): an object of model-specific parameters to be merged into the request body, e.g. `{"reasoning_effort": "high"}`.
+  * `streamUsage` (optional, default `true`): send `stream_options.include_usage` so the provider reports token usage. Set to `false` for models that reject it.
 
 Top-level settings (both optional):
 * `defaultModel`: model to use on startup. Defaults to the first model.
