@@ -35,6 +35,7 @@ pip install -r requirements.txt
 ```
 
 Copy `providers.json.example` to `providers.json` and edit it. See [Providers and models](#providers-and-models).
+
 Copy `mcp.json.example` to `mcp.json` and edit it, if you want to use MCP tools. See [MCP servers](#mcp-servers).
 
 Set the environment variable(s) referenced as `${VAR}` in `baseUrl` and `apiKey` for the providers you use. 
@@ -94,7 +95,7 @@ Use the -i option for image-to-text inference. In this mode, the CloudFlare Work
 You can provide your own prompt for a more specific description:
 
 ```bash
-./hans.py -i vinyl.jpg Please extract the artist, title and record label
+./hans.py -i horses.jpg Please extract the name and number of each horse
 ```
 
 ### Prompt commands

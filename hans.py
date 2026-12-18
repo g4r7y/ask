@@ -1009,7 +1009,7 @@ class Chat:
     self.usage_by_model: dict[str, dict] = {}
     # token usage of the current user turn, which may span several requests
     self.turn_usage = new_usage()
-    self.last_prompt_tokens: int | None = None
+    self.last_turn_usage = None
 
   def _record_usage(self, usage: dict | None, model_ref: str):
     """Take the turn usage tokens and increment the usage totals per model"""
@@ -1022,7 +1022,7 @@ class Chat:
       for key in ('prompt', 'completion', 'total', 'cached', 'reasoning'):
         target[key] += usage[key]
     if usage is not None:
-      self.last_prompt_tokens = usage['prompt']
+      self.last_turn_usage = usage
 
   def _end_turn(self):
     """Show the tokens used by the user turn that has just finished."""
@@ -1030,28 +1030,38 @@ class Chat:
     if sys.stdout.isatty() and turn['requests']:
       session_total = sum_usage(self.usage_by_model.values())['total']
       partial = ' (partial, usage not reported)' if turn['unreported'] else ''
-      print(f"{DK_GREY}tokens: {turn['prompt']:,} in · {turn['completion']:,} out · session {session_total:,}{partial}{COL_END}")
+      print(f"{DK_GREY}tokens: input {turn['prompt']:,} · output {turn['completion']:,} · session {session_total:,}{partial}{COL_END}")
     self.turn_usage = new_usage()
 
   def show_usage(self):
+    def requests_total(count: int) -> str:
+      return f"{count} {'request' if count == 1 else 'requests'}"
+
     total = sum_usage(self.usage_by_model.values())
     if not total['requests']:
       print(f'{BR_CYAN}No requests made yet.{COL_END}')
       return
-    print(f"{BR_CYAN}Session usage ({total['requests']} {'request' if total['requests'] == 1 else 'requests'}){COL_END}")
-    print(f"{WHITE}")
-    print(f"  input:     {total['prompt']:>10,}  (cached {total['cached']:,})")
-    print(f"  output:    {total['completion']:>10,}  (reasoning {total['reasoning']:,})")
-    print(f"  total:     {total['total']:>10,}")
-    print(f"{COL_END}")
-    if self.last_prompt_tokens is not None:
-      print(f'  last prompt:  {self.last_prompt_tokens:,}')
+    print(f"{BR_CYAN}Token usage for current session:{COL_END}")
+    print(f"{WHITE}  input:       {total['prompt']:>10,}  (cached {total['cached']:,}){COL_END}")
+    print(f"{WHITE}  output:      {total['completion']:>10,}  (reasoning {total['reasoning']:,}){COL_END}")
+    print(f"{WHITE}  total:       {total['total']:>10,}  ({requests_total(total['requests'])}){COL_END}")
+
+    if self.last_turn_usage:
+      u = self.last_turn_usage
+      print(f"{BR_CYAN}\nToken usage for last prompt:{COL_END}")
+      print(f"{WHITE}  input:       {u['prompt']:>10,}  (cached {u['cached']:,}){COL_END}")
+      print(f"{WHITE}  output:      {u['completion']:>10,}  (reasoning {u['reasoning']:,}){COL_END}")
+      print(f"{WHITE}  total:       {u['total']:>10,}{COL_END}")
+
     if len(self.usage_by_model) > 1:
-      print(f'{BR_CYAN}By model:{COL_END}')
+      print(f'{BR_CYAN}\nToken usage by model:{COL_END}')
       for ref, u in self.usage_by_model.items():
-        print(f"{YELLOW}{ref}:\n{WHITE}  {u['prompt']:>10,} in · {u['completion']:>10,} out · {u['total']:>10,} total ({u['requests']} {'request' if u['requests'] == 1 else 'requests'}){COL_END}")
+        print(f"{YELLOW}{ref}{COL_END}")
+        print(f"{WHITE}  input:       {u['prompt']:>10,}{COL_END}")
+        print(f"{WHITE}  output:      {u['completion']:>10,}{COL_END}")
+        print(f"{WHITE}  total:       {u['total']:>10,}  ({requests_total(u['requests'])}){COL_END}")
     if total['unreported']:
-      print(f"{YELLOW}⚠ {total['unreported']} requests did not report usage – totals are partial.{COL_END}")
+      print(f"{YELLOW}⚠ {requests_total(total['unreported'])} did not report usage – totals are partial.{COL_END}")
 
   def _system_message(self):
     main_clause = "You are a helpful assistant called Hans. Please answer questions briefly and professionally, without asking follow up questions. Format all responses using markdown. Don't use markdown tables with more than 4 columns."
@@ -1329,7 +1339,7 @@ def image_to_text(prompt: str, image_filename: str, one_shot: bool):
 
 
 try:
-  parser = argparse.ArgumentParser(description=f'Hans: your command line AI assistant 🐴')
+  parser = argparse.ArgumentParser(description=f'{BR_GREEN}Hans 🐴 {GREEN}Your command-line AI assistant{COL_END}')
   parser.add_argument('text', type=str, nargs='*', default=[], help='initial question to ask.')
   parser.add_argument('-q', '--quick', action='store_true', help='quick mode. Ask a single question then exit. If not set, defaults to conversation mode.')
   parser.add_argument('-m', '--model', type=str, default=None, metavar='MODEL', help='choose which model to use. Models are defined in providers.json. Model should be specified as <provider>/<model-name> or just <model-name> if unique. Defaults to defaultModel from providers.json, or the first model listed.')
