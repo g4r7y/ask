@@ -376,9 +376,57 @@ def get_tools() -> list[dict]:
   return tools
 
 
-# tool permissions remembered for this session, keyed by '<server>__<tool>'
+# tool permissions remembered across sessions, keyed by '<server>__<tool>'
 allowed_tools: set[str] = set()
 denied_tools: set[str] = set()
+
+def _settings_path() -> str:
+  # settings file should be in same dir as this script
+  return os.path.join(os.path.dirname(os.path.realpath(__file__)), 'settings.json')
+
+def load_permissions():
+  """Read tool permissions from the settings file."""
+  allowed_tools.clear()
+  denied_tools.clear()
+  path = _settings_path()
+  try:
+    with open(path, 'r') as f:
+      settings = json.load(f)
+    permissions = settings.get('permissions', {})
+    if not isinstance(permissions, dict):
+      raise ValueError("'permissions' must be an object")
+    for key, target in (('allow', allowed_tools), ('deny', denied_tools)):
+      names = permissions.get(key, [])
+      if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+        raise ValueError(f"'permissions.{key}' must be a list of tool names")
+      target.update(names)
+  except FileNotFoundError:
+    pass
+  except (json.JSONDecodeError, ValueError, AttributeError) as err:
+    allowed_tools.clear()
+    denied_tools.clear()
+    print(f'{RED}Settings file: {path} is invalid ({err}). Saved tool permissions will not be used.{COL_END}')
+
+def save_permissions():
+  """Write tool permissions to the settings file."""
+  path = _settings_path()
+  tmp_path = f'{path}.tmp'
+  try:
+    settings = {}
+    try:
+      with open(path, 'r') as f:
+        settings = json.load(f)
+    except FileNotFoundError:
+      pass
+    if not isinstance(settings, dict) or not isinstance(settings.get('permissions', {}), dict):
+      raise ValueError('existing file has an unexpected structure, so it was not overwritten')
+    settings['permissions'] = { **settings.get('permissions', {}), 'allow': sorted(allowed_tools), 'deny': sorted(denied_tools) }
+    with open(tmp_path, 'w') as f:
+      json.dump(settings, f, indent=2)
+      f.write('\n')
+    os.replace(tmp_path, path)
+  except (OSError, ValueError) as err:
+    print(f'{YELLOW}Could not save tool permissions to {path}: {err}{COL_END}')
 
 PATH_ARG_KEYS = {
   'path', 'paths', 'file', 'files', 'file_path', 'filepath', 'relative_path', 'directory', 'dir', 'folder',
@@ -436,9 +484,13 @@ def approve_tool_call(tool_function: str, tool_args: dict) -> bool:
       continue
     if answer in ('a', 'allow'):
       allowed_tools.add(tool_function)
+      denied_tools.discard(tool_function)
+      save_permissions()
       return True
     if answer in ('d', 'deny'):
       denied_tools.add(tool_function)
+      allowed_tools.discard(tool_function)
+      save_permissions()
       return False
 
 
@@ -1364,6 +1416,7 @@ try:
       print(f'{RED}{err}{COL_END}')
       sys.exit(1)
     load_mcp_config()
+    load_permissions()
     connect_mcp_servers()
     chat = Chat(model)
     chat.start(prompt, args.quick)

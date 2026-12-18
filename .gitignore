@@ -1,5 +1,6 @@
 mcp.json
 providers.json
+settings.json
 *env/
 __pycache__/
 .*

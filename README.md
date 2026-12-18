@@ -147,12 +147,21 @@ You can configure MCP servers to allow the model to use custom tools, such as fi
 
 To configure your choice of MCP servers and tools, create a `mcp.json` file in the same directory as the main script and add your MCP configuration. The JSON format closely matches Claude Desktop's MCP Server config. See the [example MCP config](./mcp.json.example) to get started.
 
-You will be asked for permission when a tool call is made. You can choose to allow or deny all subsequent calls to the same tool.
+You will be asked for permission when a tool call is made. You can choose to allow or deny all subsequent calls to the same tool. These choices are saved under the `permissions` key in `settings.json`, and apply to future sessions.
+
+```json
+{
+  "permissions": {
+    "allow": ["filesystem__read_file"],
+    "deny": ["filesystem__delete_file"]
+  }
+}
+```
 
 ## File system access
 
 The working directory is used to restrict MCP tool access to your file system. It is initially the directory you launched from, and can be changed with the `/cd` command. 
 
-If a tool call has a path argument outside the working directory, you are always prompted, even for tool calls that you have allowed always. 
+If a tool call has a path argument outside the working directory, you will always be prompted, regardless of whether the tool call is set to 'allow' in your permissions settings. 
 
 In your MCP config, use the `${cwd}` placeholder in a MCP server's `args`, `cwd`, `env` or `url` parameters - it will be replaced with the working directory whenever a tool is called.
